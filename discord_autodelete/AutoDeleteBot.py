@@ -10,6 +10,7 @@ import discord
 from discord.ext import commands, tasks
 
 from .MessageRegistry import MessageRegistry
+from .backoff import BackoffConfig, backoff_retry
 
 
 class AutoDeleteBot(commands.Bot):
@@ -23,6 +24,14 @@ class AutoDeleteBot(commands.Bot):
         self.wake_time = discord.utils.utcnow()
         self.active_sleep = None
         self.protect_pins = protect_pins
+        
+        # Rate limit backoff configuration
+        self.backoff_config = BackoffConfig(
+            base_delay=1.0,
+            max_delay=60.0,
+            max_attempts=5,
+            jitter_percent=10.0,
+        )
 
         intents = discord.Intents.none()
         intents.guilds = True
@@ -133,6 +142,31 @@ class AutoDeleteBot(commands.Bot):
         except discord.HTTPException:
             return False
 
+    async def _delete_with_backoff(self, message: discord.PartialMessage) -> None:
+        """Delete a single message with rate limit backoff."""
+        await backoff_retry(message.delete(), self.backoff_config, self.logger)
+
+    async def _bulk_delete_with_backoff(
+        self, 
+        channel: discord.TextChannel, 
+        messages: Sequence[discord.PartialMessage],
+        reason: str = None,
+    ) -> None:
+        """Bulk delete messages with rate limit backoff."""
+        await backoff_retry(
+            channel.delete_messages(messages, reason=reason),
+            self.backoff_config,
+            self.logger,
+        )
+
+    async def _get_channel_pins_with_backoff(self, channel: discord.PartialMessageable) -> list:
+        """Fetch channel pins with rate limit backoff."""
+        return await backoff_retry(
+            channel.pins(),
+            self.backoff_config,
+            self.logger,
+        )
+
     async def clear_expired_messages(self) -> None:
         async with self.delete_lock:
             async with self.message_registry:
@@ -156,7 +190,7 @@ class AutoDeleteBot(commands.Bot):
                             # Retrieve a list of pins to compare against in a single request,
                             # rather than fetching each message individually and checking its pinned status.
                             try:
-                                channel_pins = {m.id for m in await partial_channel.pins()}
+                                channel_pins = {m.id for m in await self._get_channel_pins_with_backoff(partial_channel)}
                                 message_group = tuple(m for m in message_group if m.id not in channel_pins)
                             except discord.HTTPException:
                                 pass
@@ -170,7 +204,7 @@ class AutoDeleteBot(commands.Bot):
                     non_bulk_deletable = (m for m in message_group if m.created_at <= time_limit)
 
                     if len(bulk_deletable) == 1:
-                        deletions.append(bulk_deletable[0].delete())
+                        deletions.append(self._delete_with_backoff(bulk_deletable[0]))
                     elif bulk_deletable:
                         # 2+ messages
                         try:
@@ -183,11 +217,11 @@ class AutoDeleteBot(commands.Bot):
                             # Discord limits bulk deletions to 100 messages per API call.
                             end = start + 100
                             chunk = bulk_deletable[start:end]
-                            deletions.append(channel.delete_messages(chunk, reason=deletion_reason))
+                            deletions.append(self._bulk_delete_with_backoff(channel, chunk, deletion_reason))
 
                     for m in non_bulk_deletable:
                         # Messages older than 14 days cannot be bulk-deleted.
-                        deletions.append(m.delete())
+                        deletions.append(self._delete_with_backoff(m))
 
                 attempt_count = len(messages) - skipped_count
                 failure_count = 0
